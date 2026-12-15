@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Snag</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app" id="app">
+<main>
+  <div class="top">
+    <div>
+      <h1 id="title">Connecting</h1>
+      <p class="sub num" id="sub"></p>
+    </div>
+    <div class="acts">
+      <button class="btn rec" id="rec"><i></i><span>Record</span><kbd></kbd></button>
+      <button class="btn go" id="clip"><span>Save clip</span><kbd></kbd></button>
+    </div>
+  </div>
+  <div class="strip" role="img" aria-label="Sound levels in the replay buffer"><b></b>
+    <div class="lane"><span>Game</span><canvas id="c0"></canvas></div>
+    <div class="lane"><span>Discord</span><canvas id="c1"></canvas></div>
+    <div class="lane"><span>Mic</span><canvas id="c2"></canvas></div>
+  </div>
+  <div class="axis num"><span id="from"></span><span>now</span></div>
+  <p class="alert" id="alert" role="alert" hidden></p>
+  <div class="head"><h2>Recent clips</h2><button class="link" id="folder">Open folder</button></div>
+  <div class="clips" id="clips"></div>
+</main>
+<aside>
+  <section>
+    <div class="row first"><h2>Instant replay</h2><input type="checkbox" class="sw" id="replay" aria-label="Instant replay"></div>
+    <div class="row"><span>Save clip</span><button class="key" data-key="clip_key" aria-label="Change the save clip key"></button></div>
+    <div class="row"><span>Start or stop recording</span><button class="key" data-key="record_key" aria-label="Change the record key"></button></div>
+    <p class="hint warn" id="keynote" hidden></p>
+  </section>
+  <section>
+    <h2>Video</h2>
+    <select id="monitor" aria-label="Monitor"></select>
+    <div class="stack">
+      <div class="lab"><label for="clip_secs">Clip length</label><output id="o_secs"></output></div>
+      <input type="range" id="clip_secs" min="10" max="300" step="5">
+    </div>
+    <div class="stack">
+      <div class="lab"><label for="mbps">Quality</label><output id="o_mbps"></output></div>
+      <input type="range" id="mbps" min="5" max="100" step="1">
+    </div>
+    <p class="hint num" id="size"></p>
+    <div class="row"><label for="height">Resolution</label><select id="height"></select></div>
+    <div class="row"><label for="fps">Frame rate</label><select id="fps"><option value="30">30 fps</option><option value="60">60 fps</option><option value="120">120 fps</option></select></div>
+  </section>
+  <section>
+    <h2>Microphone</h2>
+    <select id="mic" aria-label="Microphone"></select>
+    <p class="hint" id="michint">Snag only ever uses this mic. If it disconnects you get a warning, and it reconnects by itself.</p>
+  </section>
+  <section>
+    <h2>Volume in clips</h2>
+    <div class="stack">
+      <div class="lab"><label for="mic_volume">Your mic</label><output id="o_mic"></output></div>
+      <input type="range" id="mic_volume" min="0" max="200" step="5">
+    </div>
+    <div class="stack">
+      <div class="lab"><label for="discord_volume">Discord</label><output id="o_discord"></output></div>
+      <input type="range" id="discord_volume" min="0" max="200" step="5">
+    </div>
+    <div class="stack">
+      <div class="lab"><label for="game_volume">Game and everything else</label><output id="o_game"></output></div>
+      <input type="range" id="game_volume" min="0" max="200" step="5">
+    </div>
+    <div class="row"><label for="balance">Match volumes in every clip</label><input type="checkbox" class="sw" id="balance"></div>
+    <p class="hint" id="balhint"></p>
+    <p class="hint">Mic, Discord and game are also saved as separate, untouched tracks for editing.</p>
+  </section>
+  <section>
+    <h2>Where clips go</h2>
+    <button class="path" id="dir" title="Change folder"></button>
+    <p class="hint">Each game gets its own folder. Everything else goes in Desktop.</p>
+    <div id="apps"></div>
+  </section>
+  <section>
+    <h2>General</h2>
+    <div class="row"><label for="autostart">Start with Windows</label><input type="checkbox" class="sw" id="autostart"></div>
+    <div class="row"><label for="sounds">Sounds</label><input type="checkbox" class="sw" id="sounds"></div>
+    <div class="row"><label for="popups">Popups</label><input type="checkbox" class="sw" id="popups"></div>
+  </section>
+</aside>
+</div>
+<div class="say" id="say" role="status"></div>
+<script src="app.js"></script>
+</body>
+</html>
