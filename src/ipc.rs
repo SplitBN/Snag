@@ -112,7 +112,10 @@ fn answer(st: &Arc<State>, v: &Value) -> Res<Value> {
             json!({ "config": &*st.cfg() })
         }
         "clip" => {
-            save::clip(st);
+            match v["screen"].as_u64() {
+                Some(n) => save::clip_screen(st, n as usize),
+                None => save::clip(st),
+            }
             json!({})
         }
         "record" => {
@@ -166,5 +169,10 @@ fn status(st: &State) -> Value {
         "clips": &*st.clips.lock().unwrap(),
         "apps": seen,
         "hotkeys": &*st.hotkey_note.lock().unwrap(),
+        "screens": st.extras.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| json!({
+            "id": e.dev.id, "name": e.dev.name, "video": health(&e.video), "size": *e.size.lock().unwrap(),
+            "frames": e.frames.load(Relaxed), "dropped": e.dropped.load(Relaxed),
+            "held": e.hub.held().0, "mb": e.hub.held().1 >> 20, "saving": e.saving.load(SeqCst),
+        })).collect::<Vec<_>>(),
     })
 }

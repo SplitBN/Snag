@@ -3,11 +3,13 @@
 
 use crate::devices::{find_monitor, Monitor};
 use crate::encoder::{Encoder, Settings};
-use crate::state::{set, State};
+use crate::config::{Config, Device};
+use crate::hub::Hub;
+use crate::state::{set, Extra, Health, State};
 use crate::util::{fault, now, Res, SEC};
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering::*};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::core::{factory, Interface};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
@@ -26,22 +28,86 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
+/// What one capture thread feeds: the main monitor, or one of the extra ones.
+struct Target<'a> {
+    st: &'a Arc<State>,
+    extra: Option<&'a Arc<Extra>>,
+}
+
+impl Target<'_> {
+    fn hub(&self) -> &Arc<Hub> { self.extra.map(|e| &e.hub).unwrap_or(&self.st.hub) }
+    fn health(&self) -> &Mutex<Health> { self.extra.map(|e| &e.video).unwrap_or(&self.st.video) }
+    fn frames(&self) -> &AtomicU64 { self.extra.map(|e| &e.frames).unwrap_or(&self.st.frames) }
+    fn dropped(&self) -> &AtomicU64 { self.extra.map(|e| &e.dropped).unwrap_or(&self.st.dropped) }
+    fn reopened(&self) -> &AtomicU64 { self.extra.map(|e| &e.reopened).unwrap_or(&self.st.reopened) }
+    fn size(&self) -> &Mutex<(u32, u32)> { self.extra.map(|e| &e.size).unwrap_or(&self.st.size) }
+    fn monitor(&self, cfg: &Config) -> Option<Device> {
+        match self.extra { Some(e) => Some(e.dev.clone()), None => cfg.monitor.clone() }
+    }
+    fn gone(&self) -> bool {
+        self.st.quit.load(SeqCst) || self.extra.map(|e| e.stop.load(SeqCst)).unwrap_or(false)
+    }
+    /// Extra monitors only keep a replay; recordings are of the main one.
+    fn wanted(&self) -> bool {
+        match self.extra { Some(_) => self.st.cfg().replay, None => wanted(self.st) }
+    }
+    /// Extra monitors get the same bits per pixel as the main one, so a smaller screen costs less.
+    fn mbps(&self, cfg: &Config, out: (u32, u32)) -> u32 {
+        let main = *self.st.size.lock().unwrap();
+        if self.extra.is_none() || main.0 == 0 { return cfg.mbps }
+        let k = (out.0 as f64 * out.1 as f64) / (main.0 as f64 * main.1 as f64);
+        ((cfg.mbps as f64 * k).round() as u32).clamp(2, cfg.mbps)
+    }
+}
+
 pub fn run(st: Arc<State>) {
+    run_for(Target { st: &st, extra: None })
+}
+
+/// Keeps one capture thread going for each extra monitor in the settings.
+pub fn extras(st: Arc<State>) {
+    while !st.quit.load(SeqCst) {
+        let cfg = st.cfg();
+        let mut list = st.extras.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|e| {
+            let keep = cfg.screens.iter().any(|s| s.monitor.id == e.dev.id);
+            if !keep { e.stop.store(true, SeqCst) }
+            keep
+        });
+        let mut changed = false;
+        for s in &cfg.screens {
+            if !list.iter().any(|e| e.dev.id == s.monitor.id) {
+                let e = Arc::new(Extra::new(s.monitor.clone(), cfg.clip_secs));
+                let (st2, e2) = (st.clone(), e.clone());
+                let _ = std::thread::Builder::new().name("screen+".into()).spawn(move || run_for(Target { st: &st2, extra: Some(&e2) }));
+                list.push(e);
+                changed = true;
+            }
+        }
+        // Same order as the settings, so key N saves monitor N.
+        if changed { list.sort_by_key(|e| cfg.screens.iter().position(|s| s.monitor.id == e.dev.id)) }
+        for e in list.iter() { e.hub.set_keep(cfg.clip_secs) }
+        drop(list);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn run_for(t: Target) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     let mut fails = 0u32;
-    while !st.quit.load(SeqCst) {
-        if !wanted(&st) {
-            set(&st.video, true, "off");
+    while !t.gone() {
+        if !t.wanted() {
+            set(t.health(), true, "off");
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
         let began = now();
-        match session(&st) {
+        match session(&t) {
             Ok(why) => {
-                crate::logf!("capture ended: {why}");
+                crate::logf!("capture ended{}: {why}", t.extra.map(|e| format!(" on {}", e.dev.name)).unwrap_or_default());
                 fails = 0
             }
             Err(e) => {
@@ -51,7 +117,7 @@ pub fn run(st: Arc<State>) {
                 fails += 1;
                 let e = e.to_string();
                 let friendly = if e.contains("monitor") || e.contains("encoder") { &e } else { "reconnecting to the screen" };
-                if set(&st.video, false, friendly) || fails % 60 == 0 {
+                if set(t.health(), false, friendly) || fails % 60 == 0 {
                     crate::logf!("capture failed (try {fails}): {e}")
                 }
                 std::thread::sleep(Duration::from_millis((fails as u64 * 100).min(1500)));
@@ -262,13 +328,15 @@ impl Drop for Capture {
     }
 }
 
-fn session(st: &Arc<State>) -> Res<&'static str> {
+fn session(tg: &Target) -> Res<&'static str> {
+    let st = tg.st;
     let cfg = st.cfg();
+    let want = tg.monitor(&cfg);
     let gen = st.video_gen.load(SeqCst);
     if fault("screen") {
         return Err("lost the screen (test)".into());
     }
-    let m = find_monitor(&cfg.monitor).ok_or_else(|| match &cfg.monitor {
+    let m = find_monitor(&want).ok_or_else(|| match &want {
         Some(d) => format!("monitor {} isn't connected", d.name),
         None => "no monitor connected".to_string(),
     })?;
@@ -281,12 +349,14 @@ fn session(st: &Arc<State>) -> Res<&'static str> {
 
     let mut conv = Converter::new(&dev, &ctx, out)?;
     let s2 = st.clone();
+    let main = tg.extra.is_none();
     let on_split = move || {
-        s2.notify(crate::state::Kind::Info, "Recording stopped", "Video settings changed. What you had is saved.");
+        if main { s2.notify(crate::state::Kind::Info, "Recording stopped", "Video settings changed. What you had is saved.") }
     };
-    let enc = Encoder::new(&dev, &Settings { w: out.0, h: out.1, fps: cfg.fps, mbps: cfg.mbps }, st.hub.clone(), Arc::new(on_split))?;
-    *st.size.lock().unwrap() = out;
-    crate::logf!("capturing {} at {}x{}, {} fps, {} Mbps", m.dev.name, out.0, out.1, cfg.fps, cfg.mbps);
+    let mbps = tg.mbps(&cfg, out);
+    let enc = Encoder::new(&dev, &Settings { w: out.0, h: out.1, fps: cfg.fps, mbps }, tg.hub().clone(), Arc::new(on_split))?;
+    *tg.size().lock().unwrap() = out;
+    crate::logf!("capturing {} at {}x{}, {} fps, {} Mbps", m.dev.name, out.0, out.1, cfg.fps, mbps);
 
     let timer = Timer::new()?;
     let step = SEC / cfg.fps as i64;
@@ -294,7 +364,7 @@ fn session(st: &Arc<State>) -> Res<&'static str> {
     let mut n: i64 = 0;
     let mut cur: Option<ID3D11Texture2D> = None;
     let mut check = start + SEC;
-    let base = st.frames.load(Relaxed);
+    let base = tg.frames().load(Relaxed);
     // A still screen and a capture that quietly died look the same: no new frames. Reopening tells
     // them apart, because a live one always delivers the current picture straight away.
     let mut fresh = now();
@@ -307,13 +377,17 @@ fn session(st: &Arc<State>) -> Res<&'static str> {
         if t > due + step {
             let skip = (t - due) / step;
             n += skip;
-            st.dropped.fetch_add(skip as u64, Relaxed);
+            tg.dropped().fetch_add(skip as u64, Relaxed);
             due = start + n * SEC / cfg.fps as i64;
         }
         timer.until(due);
 
         if st.quit.load(SeqCst) {
             return Ok("quitting");
+        }
+        if tg.gone() {
+            tg.hub().clear();
+            return Ok("monitor taken off the list");
         }
         if st.video_gen.load(SeqCst) != gen {
             return Ok("starting over");
@@ -329,11 +403,11 @@ fn session(st: &Arc<State>) -> Res<&'static str> {
         }
         if t > check {
             check = t + SEC;
-            if find_monitor(&cfg.monitor).map(|x| x.handle) != Some(m.handle) {
+            if find_monitor(&want).map(|x| x.handle) != Some(m.handle) {
                 return Ok("monitor changed");
             }
-            if !wanted(st) {
-                st.hub.clear();
+            if !tg.wanted() {
+                tg.hub().clear();
                 return Ok("replay turned off");
             }
         }
@@ -344,7 +418,7 @@ fn session(st: &Arc<State>) -> Res<&'static str> {
         if reopened == 0 && now() - fresh > patience {
             cap = Capture::open(&rt, &m)?;
             reopened = now();
-            st.reopened.fetch_add(1, Relaxed);
+            tg.reopened().fetch_add(1, Relaxed);
         }
 
         // Newest frame wins. If nothing on screen changed, the last one is sent again for free.
@@ -374,11 +448,11 @@ fn session(st: &Arc<State>) -> Res<&'static str> {
         }
         if let Some(tex) = &cur {
             if enc.submit(tex, due, step)? {
-                set(&st.video, true, "on");
+                set(tg.health(), true, "on");
             } else {
-                st.dropped.fetch_add(1, Relaxed);
+                tg.dropped().fetch_add(1, Relaxed);
             }
-            st.frames.store(base + enc.shared.frames.load(Relaxed), Relaxed);
+            tg.frames().store(base + enc.shared.frames.load(Relaxed), Relaxed);
         }
     }
 }

@@ -5,7 +5,7 @@ use crate::games;
 use crate::hub::*;
 use crate::mix::{self, Level};
 use crate::mp4::{self, Run, Sample, Track};
-use crate::state::{Kind, Saved, State};
+use crate::state::{Extra, Kind, Saved, State};
 use crate::util::{local_time, now, Res, SEC};
 use std::fs::File;
 use std::io::{BufWriter, Read};
@@ -61,27 +61,43 @@ fn skip(first: Option<&Packet>, t0: i64) -> u32 {
 }
 
 pub fn clip(st: &Arc<State>) {
+    clip_of(st, None)
+}
+
+/// Save a clip of extra monitor number `n` in the settings' list.
+pub fn clip_screen(st: &Arc<State>, n: usize) {
+    let Some(id) = st.cfg().screens.get(n).map(|s| s.monitor.id.clone()) else { return };
+    let e = st.extras.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|e| e.dev.id == id).cloned();
+    match e {
+        Some(e) => clip_of(st, Some(e)),
+        None => st.notify(Kind::Bad, "Clip not saved", "That monitor isn't being recorded yet."),
+    }
+}
+
+fn clip_of(st: &Arc<State>, extra: Option<Arc<Extra>>) {
     if !st.cfg().replay {
         st.notify(Kind::Bad, "Replay is off", "Turn it on in Snag to save clips.");
         return;
     }
     let pressed = now();
-    if st.saving.swap(true, SeqCst) {
+    let busy = extra.as_ref().map(|e| &e.saving).unwrap_or(&st.saving);
+    if busy.swap(true, SeqCst) {
         return;
     }
-    st.notify(Kind::Busy, "Saving clip", format!("Last {} s", st.cfg().clip_secs));
+    let of = extra.as_ref().map(|e| format!(" of {}", e.dev.name)).unwrap_or_default();
+    st.notify(Kind::Busy, format!("Saving clip{of}"), format!("Last {} s", st.cfg().clip_secs));
     let st = st.clone();
     std::thread::spawn(move || {
         com();
-        let r = clip_now(&st, pressed);
-        st.saving.store(false, SeqCst);
+        let r = clip_now(&st, pressed, extra.as_ref());
+        extra.as_ref().map(|e| &e.saving).unwrap_or(&st.saving).store(false, SeqCst);
         match r {
             Ok(c) => {
                 let what = format!("{} · {:.0} s", c.folder, c.secs);
                 match c.mic.as_str() {
                     "missing" => st.notify(Kind::Bad, "Clip saved, but your mic was disconnected", what),
                     "silent" => st.notify(Kind::Info, "Clip saved, mic was silent", what),
-                    _ => st.notify(Kind::Good, "Clip saved", what),
+                    _ => st.notify(Kind::Good, format!("Clip{of} saved"), what),
                 }
                 st.add_clip(c);
             }
@@ -90,17 +106,18 @@ pub fn clip(st: &Arc<State>) {
     });
 }
 
-fn clip_now(st: &State, pressed: i64) -> Res<Saved> {
+fn clip_now(st: &State, pressed: i64, extra: Option<&Arc<Extra>>) -> Res<Saved> {
     let cfg = st.cfg();
     let from = pressed - cfg.clip_secs as i64 * SEC;
+    let pics = extra.map(|e| &e.hub).unwrap_or(&st.hub);
     // Audio runs up to a quarter second behind, so wait for it to reach the key press.
     for _ in 0..40 {
-        if [VIDEO, SYSTEM, DISCORD, MIC].iter().all(|t| st.hub.latest(*t) >= pressed) {
+        if pics.latest(VIDEO) >= pressed && [SYSTEM, DISCORD, MIC].iter().all(|t| st.hub.latest(*t) >= pressed) {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let snap = st.hub.snapshot(from, pressed).ok_or("Nothing recorded yet. Try again in a few seconds.")?;
+    let snap = st.hub.snapshot_with(pics, from, pressed).ok_or("Nothing recorded yet. Try again in a few seconds.")?;
     let t0 = snap.q[VIDEO][0].pts;
     let secs = (snap.q[VIDEO].last().unwrap().pts - t0) as f64 / SEC as f64;
     if secs < 0.5 {
@@ -139,7 +156,7 @@ fn clip_now(st: &State, pressed: i64) -> Res<Saved> {
     }
 
     let folder = games::dominant(st, t0, pressed);
-    let (path, folder) = target(&cfg.save_dir, &folder)?;
+    let (path, folder) = target(&cfg.save_dir, &folder, extra.map(|e| e.dev.name.as_str()))?;
     let tmp = path.with_extension("saving");
     let write = || -> Res<u64> {
         let mut w = BufWriter::with_capacity(4 << 20, File::create(&tmp)?);
@@ -244,13 +261,18 @@ fn mic_verdict(st: &State, from: i64, to: i64) -> &'static str {
 
 /// Where the next file goes, creating the game's folder. Falls back to the Videos folder
 /// rather than losing the clip if the chosen drive is gone.
-fn target(dir: &str, folder: &str) -> Res<(PathBuf, String)> {
+/// `screen` names the extra monitor a clip is of, so it can't be mistaken for the main one.
+fn target(dir: &str, folder: &str, screen: Option<&str>) -> Res<(PathBuf, String)> {
     let make = |root: &Path| -> std::io::Result<(PathBuf, String)> {
         let name = games::existing_folder(root, folder);
         let d = root.join(&name);
         std::fs::create_dir_all(&d)?;
         let (y, mo, da, h, mi, s) = local_time();
-        let stem = format!("{name} {y}.{mo:02}.{da:02} - {h:02}.{mi:02}.{s:02}");
+        let mut stem = format!("{name} {y}.{mo:02}.{da:02} - {h:02}.{mi:02}.{s:02}");
+        if let Some(m) = screen {
+            let m: String = m.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+            stem = format!("{stem} [{}]", m.trim());
+        }
         let free = (1..).map(|n| d.join(if n == 1 { format!("{stem}.mp4") } else { format!("{stem} ({n}).mp4") })).find(|p| !p.exists() && !p.with_extension("saving").exists());
         Ok((free.unwrap(), name))
     };
@@ -406,7 +428,7 @@ fn record(st: &Arc<State>) -> Res<Saved> {
     let bytes = f.metadata()?.len();
     drop(f);
     let folder = games::dominant(st, t0, end);
-    let (path, folder) = target(&root.display().to_string(), &folder)?;
+    let (path, folder) = target(&root.display().to_string(), &folder, None)?;
     std::fs::rename(&tmp, &path)?;
     let secs = (end - t0) as f64 / SEC as f64;
     crate::logf!("recorded {} ({secs:.0} s, {} MB)", path.display(), bytes >> 20);

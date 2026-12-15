@@ -45,6 +45,8 @@ pub fn run(cfg: Config) {
     let s = state.clone();
     std::thread::Builder::new().name("screen".into()).spawn(move || video::run(s)).unwrap();
     let s = state.clone();
+    std::thread::Builder::new().name("screens".into()).spawn(move || video::extras(s)).unwrap();
+    let s = state.clone();
     std::thread::Builder::new().name("ipc".into()).spawn(move || ipc::serve(s)).unwrap();
 
     unsafe {
@@ -148,10 +150,24 @@ pub fn set_autostart(on: bool) {
 /// Two routes for every key. RegisterHotKey works even over apps running as admin, but fails if
 /// another program took the combination first. Raw input can't be taken by anyone. Whichever
 /// arrives first wins and the other is ignored.
+/// Hotkey ids: 1 clip, 2 record, SCREEN_KEYS + n clip of extra monitor n.
+const SCREEN_KEYS: i32 = 10;
+
+fn keys(c: &Config) -> Vec<(i32, Key, String)> {
+    let mut v = vec![(1, c.clip_key.clone(), "Clip".to_string()), (2, c.record_key.clone(), "Record".to_string())];
+    for (n, s) in c.screens.iter().enumerate() {
+        v.push((SCREEN_KEYS + n as i32, s.key.clone(), format!("{} clip", s.monitor.name)));
+    }
+    v
+}
+
 unsafe fn bind(h: HWND) {
     let c = st().cfg();
     let mut taken = vec![];
-    for (id, k, what) in [(1, &c.clip_key, "Clip"), (2, &c.record_key, "Record")] {
+    for n in 0..crate::config::MAX_SCREENS as i32 {
+        let _ = UnregisterHotKey(Some(h), SCREEN_KEYS + n);
+    }
+    for (id, k, what) in keys(&c) {
         let _ = UnregisterHotKey(Some(h), id);
         // A bare key would be swallowed from every other program, so those go through raw input only.
         if k.vk == 0 || !(k.ctrl || k.alt || k.shift) {
@@ -189,7 +205,8 @@ unsafe fn raw_key(l: LPARAM) {
         return;
     }
     let c = st().cfg();
-    for (k, id) in [(&c.clip_key, 1), (&c.record_key, 2)] {
+    for (id, k, _) in keys(&c) {
+        let k = &k;
         if vk != k.vk || vk == 0 {
             continue;
         }
@@ -237,15 +254,19 @@ fn fire(id: i32) {
     if !matches!(*LEARN.lock().unwrap_or_else(|e| e.into_inner()), Learn::Idle) {
         return;
     }
-    static LAST: Mutex<[i64; 2]> = Mutex::new([0; 2]);
+    static LAST: Mutex<[i64; 32]> = Mutex::new([0; 32]);
     let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = &mut l[id as usize - 1];
+    let Some(slot) = l.get_mut(id as usize) else { return };
     if now() - *slot < SEC * 6 / 10 {
         return;
     }
     *slot = now();
     drop(l);
-    if id == 1 { save::clip(st()) } else { save::toggle_recording(st()) }
+    match id {
+        1 => save::clip(st()),
+        2 => save::toggle_recording(st()),
+        n => save::clip_screen(st(), (n - SCREEN_KEYS) as usize),
+    }
 }
 
 // ---- main window --------------------------------------------------------------------------

@@ -35,7 +35,31 @@ pub struct State {
     pub clips: Mutex<Vec<Saved>>,
     pub notices: Mutex<VecDeque<Notice>>,
     pub hotkey_note: Mutex<String>,
+    pub extras: Mutex<Vec<Arc<Extra>>>,
     pub quit: AtomicBool,
+}
+
+/// One extra monitor being kept in replay. Sound comes from the main buffer.
+pub struct Extra {
+    pub dev: crate::config::Device,
+    pub hub: Arc<Hub>,
+    pub video: Mutex<Health>,
+    pub frames: AtomicU64,
+    pub dropped: AtomicU64,
+    pub reopened: AtomicU64,
+    pub size: Mutex<(u32, u32)>,
+    pub saving: AtomicBool,
+    /// Set when the monitor was taken off the list.
+    pub stop: AtomicBool,
+}
+
+impl Extra {
+    pub fn new(dev: crate::config::Device, keep: u32) -> Self {
+        let hub = Arc::new(Hub::default());
+        hub.set_keep(keep);
+        Self { dev, hub, video: Default::default(), frames: 0.into(), dropped: 0.into(), reopened: 0.into(),
+            size: Default::default(), saving: false.into(), stop: false.into() }
+    }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -98,6 +122,7 @@ impl State {
             clips: Mutex::new(load_clips()),
             notices: Default::default(),
             hotkey_note: Default::default(),
+            extras: Default::default(),
             quit: false.into(),
         }
     }

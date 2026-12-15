@@ -2,7 +2,7 @@ const $ = id => document.getElementById(id);
 const SWITCHES = ['replay', 'balance', 'autostart', 'sounds', 'popups'];
 const SLIDERS = ['clip_secs', 'mbps', 'mic_volume', 'discord_volume', 'game_volume'];
 let cfg = null, setup = null, learning = null, prev = null, rate = 0;
-let clipsKey = '', appsKey = '';
+let clipsKey = '', appsKey = '', screensKey = '';
 
 /* ---- talking to the recorder ---- */
 
@@ -38,6 +38,7 @@ const fail = e => say(e.message || String(e));
 const KEYS = { 8: 'Backspace', 9: 'Tab', 13: 'Enter', 19: 'Pause', 20: 'Caps Lock', 32: 'Space', 33: 'Page Up', 34: 'Page Down', 35: 'End', 36: 'Home', 37: 'Left', 38: 'Up', 39: 'Right', 40: 'Down', 44: 'Print Screen', 45: 'Insert', 46: 'Delete', 106: 'Num *', 107: 'Num +', 109: 'Num -', 110: 'Num .', 111: 'Num /', 144: 'Num Lock', 145: 'Scroll Lock', 186: ';', 187: '=', 188: ',', 189: '-', 190: '.', 191: '/', 192: '`', 219: '[', 220: '\\', 221: ']', 222: "'" };
 function keyName(k) {
   const v = k.vk;
+  if (!v) return 'Set a key';
   const n = KEYS[v] || (v >= 112 && v <= 135 ? 'F' + (v - 111) : v >= 96 && v <= 105 ? 'Num ' + (v - 96) : v >= 48 && v <= 90 ? String.fromCharCode(v) : 'Key ' + v);
   return [k.ctrl && 'Ctrl', k.alt && 'Alt', k.shift && 'Shift', n].filter(Boolean).join('+');
 }
@@ -112,6 +113,7 @@ function fill() {
 
   $('dir').textContent = cfg.save_dir;
   document.querySelectorAll('[data-key]').forEach(b => { if (learning !== b) b.textContent = keyName(cfg[b.dataset.key]) });
+  screens(prev);
   $('clip').querySelector('kbd').textContent = keyName(cfg.clip_key);
   $('rec').querySelector('kbd').textContent = keyName(cfg.record_key);
 }
@@ -168,6 +170,8 @@ function show(s) {
   $('rec').querySelector('span').textContent = s.recording ? 'Stop' : 'Record';
   $('clip').disabled = s.saving || !cfg.replay;
 
+  const sk = JSON.stringify((s.screens || []).map(x => [x.id, x.video]));
+  if (sk !== screensKey && !learning) { screensKey = sk; screens(s) }
   const ck = JSON.stringify([s.clips.map(c => c.path), cfg.clip_key, cfg.clip_secs, new Date().getDate()]);
   if (ck !== clipsKey) { clipsKey = ck; clips(s.clips) }
   const ak = JSON.stringify([s.apps, cfg.folders]);
@@ -251,7 +255,11 @@ for (const id of SLIDERS) {
 $('fps').onchange = e => put({ fps: +e.target.value });
 $('height').onchange = e => put({ height: +e.target.value });
 const device = (list, id) => { const m = list.find(m => m.id === id); return m ? { id: m.id, name: m.name } : null };
-$('monitor').onchange = e => put({ monitor: device(setup.monitors, e.target.value), height: 0 });
+$('monitor').onchange = e => {
+  const d = device(setup.monitors, e.target.value);
+  const main = d || setup.monitors.find(m => m.primary) || {};
+  put({ monitor: d, height: 0, screens: cfg.screens.filter(s => s.monitor.id !== main.id) });
+};
 $('mic').onchange = e => put({ mic: device(setup.mics, e.target.value) });
 $('clip').onclick = () => ask({ cmd: 'clip' }).catch(fail);
 $('rec').onclick = () => ask({ cmd: 'record' }).catch(fail);
@@ -261,7 +269,11 @@ $('dir').onclick = async () => {
   if (r.path) put({ save_dir: r.path });
 };
 
-document.querySelectorAll('[data-key]').forEach(b => b.onclick = async () => {
+// Every key in use, by what it does, so a new one can't clash.
+const allKeys = () => [['clip_key', cfg.clip_key], ['record_key', cfg.record_key], ...cfg.screens.map((s, i) => ['screen' + i, s.key])];
+
+/** Wait for the next key pressed. Returns it if it's usable for `slot`, otherwise says why and returns nothing. */
+async function learnKey(b, slot) {
   if (learning) return;
   learning = b;
   b.classList.add('wait');
@@ -280,13 +292,58 @@ document.querySelectorAll('[data-key]').forEach(b => b.onclick = async () => {
   learning = null;
   b.classList.remove('wait');
   b.blur();
-  const other = cfg[b.dataset.key === 'clip_key' ? 'record_key' : 'clip_key'];
   const bare = got && !(got.ctrl || got.alt || got.shift);
   if (bare && ((got.vk >= 48 && got.vk <= 90) || [8, 9, 13, 32].includes(got.vk))) say('Add Ctrl, Alt or Shift, or it will go off while you type.');
-  else if (got && keyName(got) === keyName(other)) say('That key is already used for the other action.');
-  else if (got) return put({ [b.dataset.key]: got });
+  else if (got && allKeys().some(([s, k]) => s !== slot && k.vk && keyName(k) === keyName(got))) say('That key is already used for something else.');
+  else if (got) return got;
   fill();
+}
+
+document.querySelectorAll('[data-key]').forEach(b => b.onclick = async () => {
+  const got = await learnKey(b, b.dataset.key);
+  if (got) put({ [b.dataset.key]: got });
 });
+
+const pixels = m => m ? m.w * m.h : 0;
+function screens(status) {
+  const main = cfg.monitor ? setup.monitors.find(m => m.id === cfg.monitor.id) : setup.monitors.find(m => m.primary);
+  const live = id => ((status || {}).screens || []).find(x => x.id === id);
+  $('screens').replaceChildren(...cfg.screens.map((s, i) => {
+    const row = el('div', 'scr'), name = el('span', '', s.monitor.name), key = el('button', 'key'), x = el('button', 'x', '×');
+    const m = setup.monitors.find(m => m.id === s.monitor.id), l = live(s.monitor.id);
+    const note = !m ? ['Not connected', true] : l && !l.video.ok && l.video.text ? [l.video.text, true] : [`${m.w} × ${m.h}`, false];
+    name.append(el('small', note[1] ? 'warn' : '', note[0]));
+    key.textContent = learning && learning.dataset.screen === String(i) ? 'Press a key' : keyName(s.key);
+    key.dataset.screen = i;
+    key.setAttribute('aria-label', `Change the key that saves a clip of ${s.monitor.name}`);
+    key.onclick = async () => {
+      const got = await learnKey(key, 'screen' + i);
+      if (got) put({ screens: cfg.screens.map((t, j) => j === i ? { ...t, key: got } : t) });
+    };
+    x.title = x.ariaLabel = `Stop keeping a replay of ${s.monitor.name}`;
+    x.onclick = () => put({ screens: cfg.screens.filter((_, j) => j !== i) });
+    row.append(name, key, x);
+    return row;
+  }));
+  const free = setup.monitors.filter(m => m !== main && !cfg.screens.some(s => s.monitor.id === m.id));
+  $('addscreen').hidden = !free.length;
+  options($('addscreen'), [['', cfg.screens.length ? 'Add another monitor' : 'Add a monitor'], ...free.map(m => [m.id, `${m.name}, ${m.w} × ${m.h}`])], '');
+  const extra = cfg.screens.reduce((t, s) => t + Math.min(1, pixels(setup.monitors.find(m => m.id === s.monitor.id)) / (pixels(main) || 1)), 0);
+  const mb = cfg.mbps * extra * cfg.clip_secs / 8;
+  $('screenhint').textContent = !setup.monitors.length || (setup.monitors.length < 2 && !cfg.screens.length)
+    ? 'Only one monitor is connected.'
+    : cfg.screens.length
+      ? `Each one keeps its own replay and saves with its own key. Sound is the same as the main clip. Uses about ${Math.round(mb / 5) * 5} MB more memory.`
+      : 'Keep a replay of another monitor too, saved with its own key.';
+}
+
+$('addscreen').onchange = async e => {
+  const m = setup.monitors.find(m => m.id === e.target.value);
+  if (!m) return;
+  await put({ screens: [...cfg.screens, { monitor: { id: m.id, name: m.name }, key: { ctrl: false, alt: false, shift: false, vk: 0 } }] });
+  const b = document.querySelector(`[data-screen="${cfg.screens.length - 1}"]`);
+  if (b) b.click();
+};
 
 addEventListener('keydown', e => {
   if (learning || e.key === 'F5' || (e.ctrlKey && ['r', 'p', 'f'].includes(e.key.toLowerCase()))) e.preventDefault();
@@ -321,7 +378,7 @@ setInterval(async () => {
 
 function mock(m) {
   const M = mock, t = performance.now(), bad = location.hash === '#bad';
-  M.cfg ??= { replay: true, clip_key: { alt: true, vk: 119 }, record_key: { alt: true, vk: 118 }, monitor: null, clip_secs: 45, mbps: 45, fps: 60, height: 0, mic: { id: 'q', name: 'Microphone (USB Mic)' }, mic_volume: 100, discord_volume: 100, game_volume: 100, balance: true, save_dir: 'C:\\Users\\you\\Videos\\Clips', autostart: true, sounds: true, popups: true, folders: {} };
+  M.cfg ??= { replay: true, clip_key: { alt: true, vk: 119 }, record_key: { alt: true, vk: 118 }, monitor: null, clip_secs: 45, mbps: 45, fps: 60, height: 0, mic: { id: 'q', name: 'Microphone (USB Mic)' }, mic_volume: 100, discord_volume: 100, game_volume: 100, balance: true, save_dir: 'C:\\Users\\you\\Videos\\Clips', autostart: true, sounds: true, popups: true, folders: {}, screens: [] };
   if (m.cmd === 'config') M.cfg = m.config;
   if (m.cmd === 'record') M.rec = M.rec ? 0 : Date.now();
   if (m.cmd === 'setup' || m.cmd === 'config') return {
@@ -341,6 +398,7 @@ function mock(m) {
     strip: [Array.from({ length: 120 }, (_, i) => .02 + .5 * w(i, .71)), talk(.09, 1.7), Array.from({ length: 120 }, (_, i) => bad && i > 80 ? 0 : w(i, .13) > .55 ? .3 * w(i, 1.9) : .0005)],
     clips: [clip('Valorant', '2026-12-14 23:38', 45, 'ok', 350), clip('Rocket League', '2026-12-14 22:10', 45, 'ok', 215), clip('Desktop', '2026-12-13 01:12', 38, 'missing', 40), clip("Tom Clancy's Rainbow Six  Siege", '2026-12-12 20:47', 754, 'ok', 190)],
     apps: [{ exe: 'VALORANT-Win64-Shipping.exe', folder: 'Valorant' }, { exe: 'brave.exe', folder: 'Desktop' }],
+    screens: M.cfg.screens.map(s => ({ id: s.monitor.id, name: s.monitor.name, video: { ok: true, text: 'on' }, size: [2560, 1440], held: 45, dropped: 0 })),
     hotkeys: bad ? 'Clip key is also used by another app. It still works here, but that app will react too.' : '',
   };
 }

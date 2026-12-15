@@ -103,12 +103,16 @@ impl Hub {
     }
 
     /// Everything from the last keyframe at or before `from` up to `to`.
-    pub fn snapshot(&self, from: i64, to: i64) -> Option<Snapshot> {
+    /// Picture from `pics` (another monitor's buffer), sound from this one.
+    pub fn snapshot_with(&self, pics: &Hub, from: i64, to: i64) -> Option<Snapshot> {
+        let (fmt, video) = {
+            let p = pics.lock();
+            let fmt = p.fmt.clone()?;
+            let v = &p.q[VIDEO];
+            let start = v.iter().rposition(|p| p.key && p.pts <= from).or_else(|| v.iter().position(|p| p.key))?;
+            (fmt, v.iter().skip(start).filter(|p| p.pts <= to).cloned().collect::<Vec<_>>())
+        };
         let g = self.lock();
-        let fmt = g.fmt.clone()?;
-        let v = &g.q[VIDEO];
-        let start = v.iter().rposition(|p| p.key && p.pts <= from).or_else(|| v.iter().position(|p| p.key))?;
-        let video: Vec<_> = v.iter().skip(start).filter(|p| p.pts <= to).cloned().collect();
         let t0 = video.first()?.pts;
         let mut q: [Vec<Packet>; TRACKS] = Default::default();
         for t in 1..TRACKS {

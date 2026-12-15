@@ -289,7 +289,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             drop(enc);
-            let s = hub.snapshot(0, i64::MAX).unwrap();
+            let s = hub.snapshot_with(&hub, 0, i64::MAX).unwrap();
             let mut out = vec![];
             for p in &s.q[VIDEO] {
                 if p.key { for ps in [&s.fmt.sps, &s.fmt.pps] { out.extend([0, 0, 0, 1]); out.extend_from_slice(ps) } }
